@@ -104,7 +104,10 @@ export_protocol() {
   generated_dir="$(mktemp -d "$RUNNER_TEMP/codex-protocol.XXXXXXXX")"
   (
     cd codex-rs
-    cargo build --locked -p codex-cli --bin codex
+    # Some official release tags need Cargo to refresh the lockfile to build.
+    # Restore the tagged copy from the index before packaging the upgrade.
+    cargo build -p codex-cli --bin codex
+    git restore --worktree -- Cargo.lock
     "$codex_bin" app-server generate-ts --experimental --out "$generated_dir"
     "$codex_bin" app-server generate-json-schema --experimental --out "$generated_dir"
   )
