@@ -7,6 +7,52 @@
 use super::*;
 
 impl ChatWidget {
+    pub(crate) fn has_rendered_cloud_text(&self, turn_id: &str, item_id: &str) -> bool {
+        self.transcript.has_replayed_cloud_text(turn_id, item_id)
+    }
+
+    /// Record replies newest-to-oldest before the loaded response window, without replay effects.
+    pub(crate) fn remember_older_cloud_reply(
+        &mut self,
+        turn_id: &str,
+        entry: &codex_app_server_protocol::ThreadItem,
+        status: &TurnStatus,
+    ) -> Option<(String, String)> {
+        let key = (turn_id.to_owned(), entry.id().to_owned());
+        if self.transcript.has_replayed_cloud_text(turn_id, entry.id()) {
+            return None;
+        }
+        let seen = self.transcript.replayed_cloud_text.as_mut()?;
+        self.transcript.older_response_order -= 1;
+        let position = self.transcript.older_response_order;
+        let finished = entry.completed_at_ms.is_some()
+            || (entry.started_at_ms.is_none() && *status != TurnStatus::InProgress);
+        if finished {
+            if self.transcript.last_agent_source.is_none()
+                && let ThreadItemPayload::AgentMessage { text, .. } = &entry.payload
+            {
+                let parsed = parse_assistant_markdown(text, self.config.cwd.as_path());
+                if !parsed.visible_markdown.trim().is_empty() {
+                    let committed = self.transcript.committed_turn_response.take();
+                    self.transcript
+                        .record_agent_markdown(parsed.visible_markdown, text.clone());
+                    self.transcript.historical_copy_order = Some(position);
+                    self.transcript.last_agent_copy_item = Some(key);
+                    if self.last_turn_id() != Some(turn_id) {
+                        self.transcript.committed_turn_response = committed;
+                    } else if let Some((order, _)) = &mut self.transcript.committed_turn_response {
+                        *order = position;
+                    }
+                }
+            }
+            return None;
+        }
+        seen.entry(turn_id.to_owned())
+            .or_default()
+            .insert(entry.id().to_owned(), (false, position));
+        Some(key)
+    }
+
     /// Restores the active typed reasoning item after a thread switch or session refresh.
     /// Its completion carries the full summary if the bounded event buffer lost earlier deltas.
     pub(crate) fn restore_active_reasoning_item(
@@ -92,6 +138,46 @@ impl ChatWidget {
         self.flush_active_cell();
     }
 
+    pub(crate) fn replay_idle_recovery(
+        &mut self,
+        mut turns: Vec<Turn>,
+        latest: Option<&str>,
+        seen: &std::collections::HashSet<String>,
+        corrected: &std::collections::HashSet<String>,
+    ) {
+        // The store snapshot already filters private items. Replay new items and corrections
+        // without repeating the completion (or interruption) of a turn the user already saw.
+        if let Some(last) = turns.iter().position(|t| Some(t.id.as_str()) == latest) {
+            for (index, turn) in turns.drain(..=last).enumerate() {
+                for entry in turn.items {
+                    if corrected.contains(entry.id())
+                        || (index == last && !seen.contains(entry.id()))
+                    {
+                        self.transcript.recording_finished_cloud_text =
+                            entry.completed_at_ms.is_some() || entry.started_at_ms.is_none();
+                        if matches!(&entry.payload, ThreadItemPayload::UserMessage { .. }) {
+                            // A started user item was not rendered. Use receipt reconciliation
+                            // so an optimistic local submission still appears only once.
+                            self.handle_thread_item(
+                                entry.payload,
+                                turn.id.clone(),
+                                ThreadItemRenderSource::Live,
+                            );
+                        } else {
+                            self.replay_thread_item(
+                                entry.payload,
+                                turn.id.clone(),
+                                ReplayKind::ThreadSnapshot,
+                            );
+                        }
+                        self.transcript.recording_finished_cloud_text = false;
+                    }
+                }
+            }
+        }
+        self.replay_thread_turns(turns, ReplayKind::ThreadSnapshot);
+    }
+
     pub(crate) fn replay_backend_thread_turns(
         &mut self,
         turns: Vec<Turn>,
@@ -155,6 +241,7 @@ impl ChatWidget {
                 self.turn_lifecycle.last_turn_id = Some(turn_id.clone());
                 self.last_non_retry_error = None;
                 self.on_replayed_task_started(started_at);
+                self.turn_lifecycle.running_from_history = true;
             }
             let trailing_reasoning_id = (status == TurnStatus::InProgress)
                 .then(|| items.last())
@@ -181,6 +268,17 @@ impl ChatWidget {
                 {
                     continue;
                 }
+                if self.thread_stream_disconnected
+                    && (entry.completed_at_ms.is_some() || entry.started_at_ms.is_none())
+                    && status == TurnStatus::InProgress
+                    && let ThreadItemPayload::AgentMessage {
+                        id,
+                        questions: Some(questions),
+                        ..
+                    } = &item
+                {
+                    self.bottom_pane.push_async_questions(id, questions);
+                }
                 if trailing_reasoning_id.as_deref() == Some(item.id())
                     && let ThreadItemPayload::Reasoning {
                         id,
@@ -202,8 +300,9 @@ impl ChatWidget {
                         Some((summary, content)),
                     );
                 } else {
-                    self.transcript.recording_finished_cloud_text =
-                        status != TurnStatus::InProgress || entry.completed_at_ms.is_some();
+                    // Item and turn pages can reflect different points in time.
+                    self.transcript.recording_finished_cloud_text = entry.completed_at_ms.is_some()
+                        || (entry.started_at_ms.is_none() && status != TurnStatus::InProgress);
                     self.replay_thread_item(item, turn_id.clone(), replay_kind);
                     self.transcript.recording_finished_cloud_text = false;
                 }
@@ -213,6 +312,10 @@ impl ChatWidget {
             } else {
                 status
             };
+            // A crash can leave a review start in history without the corresponding exit.
+            if status == TurnStatus::Interrupted {
+                self.reset_review_mode();
+            }
             if status == TurnStatus::InProgress {
                 self.status_state.reasoning_resume_turn_id = Some(turn_id.clone());
             }
@@ -288,8 +391,16 @@ impl ChatWidget {
         let replay_kind = render_source.replay_kind();
         match item {
             ThreadItemPayload::UserMessage {
-                content, client_id, ..
+                id,
+                content,
+                client_id,
             } => {
+                if !from_replay && let Some(seen) = &mut self.transcript.replayed_cloud_text {
+                    seen.entry(turn_id.clone())
+                        .or_default()
+                        .insert(id, (true, 0));
+                }
+                let held = !from_replay && self.input_queue.recovered_answers;
                 if let Some(replies) = crate::async_question_reply::parse_input(&content) {
                     let ids = replies
                         .into_iter()
@@ -297,6 +408,9 @@ impl ChatWidget {
                         .collect::<Vec<_>>();
                     let displayed_answer_changed =
                         self.bottom_pane.question_editor().resolve_answers(&ids);
+                    if held {
+                        self.prune_recovered_answers();
+                    }
                     if displayed_answer_changed && !self.bottom_pane.has_active_view() {
                         self.bottom_pane.key_chord_reset_requested = true;
                     }
@@ -309,6 +423,9 @@ impl ChatWidget {
                     from_replay,
                     &turn_id,
                 );
+                if held && !self.input_queue.recovered_answers {
+                    self.maybe_send_next_queued_input();
+                }
             }
             ThreadItemPayload::AgentMessage {
                 id,
@@ -445,7 +562,14 @@ impl ChatWidget {
                     ));
                 }
             }
-            ThreadItemPayload::HookPrompt { .. } => {}
+            ThreadItemPayload::HookPrompt { .. } => {
+                // A Stop hook continued the turn after the final answer hid the status row.
+                if self.turn_lifecycle.agent_turn_running
+                    && self.last_turn_id() == Some(turn_id.as_str())
+                {
+                    self.bottom_pane.ensure_status_indicator();
+                }
+            }
             ThreadItemPayload::CollabAgentToolCall {
                 id,
                 tool,

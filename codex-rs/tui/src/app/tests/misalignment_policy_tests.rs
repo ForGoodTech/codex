@@ -107,6 +107,7 @@ async fn misalignment_continuation_requires_current_review_and_submits_once() ->
             let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
             model.model = app.chat_widget.current_model().to_string();
             model.available_access_programs = Some(ModelAccessPrograms {
+                daybreak_availability: Default::default(),
                 cyber: vec![
                     CyberAccessProgram::Standard,
                     CyberAccessProgram::DaybreakBlue,
@@ -186,7 +187,7 @@ async fn misalignment_continuation_requires_current_review_and_submits_once() ->
             app.continue_misalignment(&mut server, Arc::clone(&review))
                 .await;
             assert!(recorded_params(&requests, "turn/start").is_empty());
-            app.thread_event_channels.remove(&thread_id);
+            app.threads.thread_event_channels.remove(&thread_id);
         }
 
         if reject {
@@ -248,9 +249,6 @@ async fn misalignment_continuation_requires_current_review_and_submits_once() ->
             params,
             codex_app_server_protocol::TurnStartParams {
                 thread_id: thread_id.to_string(),
-                cwd: (!server_owned).then(|| config.cwd.to_path_buf()),
-                runtime_workspace_roots: (!server_owned)
-                    .then(|| config.permissions.user_visible_workspace_roots().to_vec()),
                 approval_policy: (!server_owned).then_some(AskForApproval::OnRequest),
                 approvals_reviewer: None,
                 sandbox_policy: (!server_owned && !preserve).then(|| config

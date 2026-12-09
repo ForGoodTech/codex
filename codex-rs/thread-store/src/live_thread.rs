@@ -1,3 +1,4 @@
+use codex_rollout::ResponseItemEnvelope;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutPersistenceTelemetry;
 use codex_rollout::measure_and_filter_rollout_items;
@@ -24,6 +26,7 @@ use crate::StoredThread;
 use crate::StoredThreadHistory;
 use crate::ThreadMetadataPatch;
 use crate::ThreadStore;
+use crate::ThreadStoreCreatePreparation;
 use crate::ThreadStoreError;
 use crate::ThreadStoreFuture;
 use crate::ThreadStoreResult;
@@ -137,6 +140,22 @@ impl LiveThread {
         thread_store: Arc<dyn ThreadStore>,
         params: CreateThreadParams,
     ) -> ThreadStoreResult<Self> {
+        Self::create_inner(thread_store, params, /*preparation*/ None).await
+    }
+
+    pub async fn create_with_preparation(
+        thread_store: Arc<dyn ThreadStore>,
+        params: CreateThreadParams,
+        preparation: ThreadStoreCreatePreparation,
+    ) -> ThreadStoreResult<Self> {
+        Self::create_inner(thread_store, params, Some(preparation)).await
+    }
+
+    async fn create_inner(
+        thread_store: Arc<dyn ThreadStore>,
+        params: CreateThreadParams,
+        preparation: Option<ThreadStoreCreatePreparation>,
+    ) -> ThreadStoreResult<Self> {
         let thread_id = params.thread_id;
         let history_mode = params.history_mode;
         let inherited_preview = if params.forked_from_id.is_some() {
@@ -149,7 +168,14 @@ impl LiveThread {
         };
         let metadata_sync =
             ThreadMetadataSync::for_create(&params, inherited_preview.as_deref()).await;
-        thread_store.create_thread(params).await?;
+        match preparation {
+            Some(preparation) => {
+                thread_store
+                    .create_thread_with_preparation(params, preparation)
+                    .await?;
+            }
+            None => thread_store.create_thread(params).await?,
+        }
         Ok(Self {
             thread_id,
             history_mode,
@@ -167,6 +193,7 @@ impl LiveThread {
         thread_store: Arc<dyn ThreadStore>,
         mut params: CreateThreadParams,
         inherited_model_context: &[RolloutItem],
+        create_preparation: Option<ThreadStoreCreatePreparation>,
         guard: &mut LiveThreadInitGuard,
     ) -> ThreadStoreResult<Self> {
         let persisted_prefix_item_count = inherited_model_context
@@ -183,7 +210,18 @@ impl LiveThread {
                     message: "inherited model context is too large".to_string(),
                 })?,
         );
-        let live_thread = guard.acquire(Self::create(thread_store, params)).await?;
+        let live_thread = match create_preparation {
+            Some(preparation) => {
+                guard
+                    .acquire(Self::create_with_preparation(
+                        thread_store,
+                        params,
+                        preparation,
+                    ))
+                    .await?
+            }
+            None => guard.acquire(Self::create(thread_store, params)).await?,
+        };
         live_thread
             .persist_appended_items(inherited_model_context)
             .await?;
@@ -233,11 +271,7 @@ impl LiveThread {
         ))
     }
 
-    #[tracing::instrument(
-        level = "trace",
-        skip_all,
-        fields(item_count = raw_items.len())
-    )]
+    #[tracing::instrument(level = "trace", skip_all, fields(item_count = raw_items.len()))]
     pub async fn append_items(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
         let items = self
             .persist_appended_items(raw_items)
@@ -246,25 +280,15 @@ impl LiveThread {
         if items.is_empty() {
             return Ok(());
         }
-        let update = self
-            .metadata_sync
-            .lock()
-            .await
-            .observe_appended_items(items.as_slice());
-        if let Some(update) = update {
-            self.thread_store
-                .record_thread_metadata(UpdateThreadMetadataParams {
-                    thread_id: self.thread_id,
-                    patch: update.patch.clone(),
-                    include_archived: true,
-                })
-                .await?;
-            self.metadata_sync
+        if self.should_defer_rollout_metadata().await {
+            let _ = self
+                .metadata_sync
                 .lock()
                 .await
-                .mark_pending_update_applied(&update);
+                .observe_appended_items(items.as_slice());
+            return Ok(());
         }
-        Ok(())
+        self.observe_appended_metadata(&items).await
     }
 
     /// Returns the filtered items if sampling already needed to collect them.
@@ -293,8 +317,27 @@ impl LiveThread {
         }))
     }
 
+    async fn should_defer_rollout_metadata(&self) -> bool {
+        if self.history_mode == ThreadHistoryMode::Paginated
+            && let Some(store) = self
+                .thread_store
+                .as_any()
+                .downcast_ref::<LocalThreadStore>()
+        {
+            store.config.sqlite.prefers_rollback_journal().await
+        } else {
+            false
+        }
+    }
+
     pub async fn persist(&self, context: PersistContext) -> ThreadStoreResult<()> {
         if context.allows_background_persistence() {
+            if self.should_defer_rollout_metadata().await {
+                return self
+                    .thread_store
+                    .persist_thread(self.thread_id, context)
+                    .await;
+            }
             let update = self
                 .metadata_sync
                 .lock()
@@ -307,6 +350,73 @@ impl LiveThread {
             .await?;
         let update = self.metadata_sync.lock().await.take_pending_update();
         self.apply_pending_metadata_update(update, context).await
+    }
+
+    pub async fn seal_realtime_items(&self, items: Vec<RealtimeItem>) -> ThreadStoreResult<()> {
+        if self.thread_store.uses_separate_realtime_frame_store() {
+            return self
+                .thread_store
+                .seal_realtime_items(self.thread_id, items)
+                .await;
+        }
+        if items.last().is_some_and(|item| {
+            matches!(
+                item.content,
+                codex_protocol::realtime::RealtimeItemContent::SessionInputSaved {
+                    reason: codex_protocol::realtime::SessionInputReason::SessionEnd,
+                    ..
+                }
+            )
+        }) {
+            self.thread_store
+                .seal_realtime_items(self.thread_id, items.clone())
+                .await?;
+            let records = items
+                .into_iter()
+                .map(RolloutItem::RealtimeItem)
+                .collect::<Vec<_>>();
+            self.observe_appended_metadata(&records).await?;
+            return Ok(());
+        }
+        let records: Vec<_> = items.into_iter().map(RolloutItem::RealtimeItem).collect();
+        self.append_items(&records).await?;
+        self.flush().await
+    }
+
+    pub async fn seal_realtime_input(
+        &self,
+        frames: Vec<RealtimeItem>,
+        input: ResponseItemEnvelope,
+    ) -> ThreadStoreResult<()> {
+        let record = RolloutItem::ResponseItem(input.clone());
+        self.thread_store
+            .seal_realtime_input(self.thread_id, frames, input)
+            .await?;
+        // The store owns the idempotent acceptance barrier. Apply append-derived
+        // metadata afterward so retrying a failed metadata update cannot append again.
+        self.observe_appended_metadata(&[record]).await
+    }
+
+    async fn observe_appended_metadata(&self, items: &[RolloutItem]) -> ThreadStoreResult<()> {
+        let update = self
+            .metadata_sync
+            .lock()
+            .await
+            .observe_appended_items(items);
+        if let Some(update) = update {
+            self.thread_store
+                .record_thread_metadata(UpdateThreadMetadataParams {
+                    thread_id: self.thread_id,
+                    patch: update.patch.clone(),
+                    include_archived: true,
+                })
+                .await?;
+            self.metadata_sync
+                .lock()
+                .await
+                .mark_pending_update_applied(&update);
+        }
+        Ok(())
     }
 
     pub async fn flush(&self) -> ThreadStoreResult<()> {

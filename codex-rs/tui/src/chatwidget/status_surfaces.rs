@@ -8,20 +8,18 @@ use crate::bottom_pane::status_line_from_segments;
 use crate::branch_summary;
 use crate::chatwidget::limit_label_for_window;
 use crate::chatwidget::rate_limits::get_limits_duration;
-use crate::legacy_core::config::Config;
 use crate::model_catalog::LUNA_RESERVE_MODEL;
+use crate::session_state::ConfirmedPermissions;
 use crate::status::format_credit_micros;
 use crate::status::format_estimated_usd_micros;
 use crate::status::format_tokens_compact;
 use crate::terminal_program_status::ProgramStatus;
 use crate::thread_label::ThreadLabelStyle;
-use codex_app_server_protocol::AskForApproval;
 use codex_config::ConfigLayerSource;
 use codex_config::os_host_name;
-use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::models::PermissionProfile;
-use codex_utils_sandbox_summary::summarize_permission_profile;
+use codex_utils_sandbox_summary::summarize_permission_profile_category;
 
 /// Items shown in the terminal title when the user has not configured a
 /// custom selection. Unnamed threads omit the name until one is available.
@@ -145,7 +143,7 @@ impl ChatWidget {
             self.status_line_branch_pending = false;
             self.status_line_branch_lookup_complete = false;
         } else {
-            let cwd = self.status_line_cwd().to_path_buf();
+            let cwd = self.session_cwd().to_path_buf();
             self.sync_status_line_branch_state(&cwd);
             if !self.status_line_branch_lookup_complete {
                 self.request_status_line_branch(cwd);
@@ -157,7 +155,7 @@ impl ChatWidget {
             self.status_line_git_summary_pending = false;
             self.status_line_git_summary_lookup_complete = false;
         } else {
-            let cwd = self.status_line_cwd().to_path_buf();
+            let cwd = self.session_cwd().to_path_buf();
             self.sync_status_line_git_summary_state(&cwd);
             if !self.status_line_git_summary_lookup_complete {
                 self.request_status_line_git_summary(cwd);
@@ -305,8 +303,7 @@ impl ChatWidget {
     pub(crate) fn desired_program_status(&self) -> ProgramStatus {
         if let Some(kind) = self.bottom_pane.program_status_blocked_kind() {
             ProgramStatus::Blocked(kind)
-        } else if self.bottom_pane.is_task_running()
-            || self.is_user_turn_pending_or_running()
+        } else if self.is_user_turn_pending_or_running()
             || (self.status_state.program_status_after_turn == ProgramStatus::Done
                 && self
                     .current_goal_status
@@ -329,7 +326,7 @@ impl ChatWidget {
         }
     }
 
-    pub(super) fn iterm_session_detail(&self, status: ProgramStatus) -> Option<&str> {
+    pub(super) fn session_status_detail(&self, status: ProgramStatus) -> Option<&str> {
         (status == ProgramStatus::Working && self.bottom_pane.is_task_running())
             .then_some(self.status_state.current_status.header.as_str())
             .filter(|detail| *detail != "Working")
@@ -428,7 +425,7 @@ impl ChatWidget {
         if !selections.uses_git_branch() {
             return;
         }
-        let cwd = self.status_line_cwd().to_path_buf();
+        let cwd = self.session_cwd().to_path_buf();
         self.sync_status_line_branch_state(&cwd);
         self.request_status_line_branch(cwd);
     }
@@ -438,7 +435,7 @@ impl ChatWidget {
         if !selections.uses_git_summary() {
             return;
         }
-        let cwd = self.status_line_cwd().to_path_buf();
+        let cwd = self.session_cwd().to_path_buf();
         self.sync_status_line_git_summary_state(&cwd);
         self.request_status_line_git_summary(cwd);
     }
@@ -487,17 +484,20 @@ impl ChatWidget {
             })
     }
 
-    pub(super) fn status_line_cwd(&self) -> &Path {
-        self.current_cwd
-            .as_deref()
-            .unwrap_or(self.config.cwd.as_path())
+    /// Working directory reported by the server, falling back to config during startup.
+    pub(crate) fn session_cwd(&self) -> &PathUri {
+        &self.current_cwd
     }
 
-    pub(super) fn status_line_workspace_cwd(&self) -> &Path {
-        self.primary_environment_cwd
+    pub(crate) fn session_workspace_roots(&self) -> &[PathUri] {
+        &self.current_workspace_roots
+    }
+
+    pub(super) fn status_line_workspace_cwd(&self) -> PathBuf {
+        self.default_environment_cwd
             .as_ref()
-            .map(|cwd| Path::new(cwd.path.as_str()))
-            .unwrap_or_else(|| self.status_line_cwd())
+            .map(|cwd| cwd.path.to_path_buf())
+            .unwrap_or_else(|| self.session_cwd().to_path_buf())
     }
 
     fn workspace_directory_display(&self) -> String {
@@ -508,11 +508,11 @@ impl ChatWidget {
             .as_ref()
             .is_none_or(|connection| connection.is_local_daemon)
             && self
-                .primary_environment_cwd
+                .default_environment_cwd
                 .as_ref()
                 .is_none_or(|cwd| cwd.is_server_local)
         {
-            format_directory_display(cwd, /*max_width*/ None)
+            format_directory_display(&cwd, /*max_width*/ None)
         } else {
             cwd.display().to_string()
         }
@@ -549,7 +549,14 @@ impl ChatWidget {
 
     /// Returns a cached project-root display name for the active cwd.
     fn status_line_project_root_name(&mut self) -> Option<String> {
-        let cwd = self.status_line_cwd().to_path_buf();
+        if self
+            .remote_connection
+            .as_ref()
+            .is_some_and(|connection| !connection.is_local_daemon)
+        {
+            return None;
+        }
+        let cwd = self.session_cwd().to_abs_path().ok()?.into_path_buf();
         if let Some(cache) = &self.status_line_project_root_name_cache
             && cache.cwd == cwd
         {
@@ -569,14 +576,11 @@ impl ChatWidget {
     /// This prefers the cached project-root name and falls back to the current
     /// directory name when no project root can be inferred.
     fn terminal_title_project_name(&mut self) -> Option<String> {
-        let project = self.status_line_project_root_name().or_else(|| {
-            let cwd = self.status_line_cwd();
-            Some(
-                cwd.file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format_directory_display(cwd, /*max_width*/ None)),
-            )
-        })?;
+        let project = self.status_line_project_root_name().unwrap_or_else(|| {
+            self.session_cwd()
+                .basename()
+                .unwrap_or_else(|| self.session_cwd().inferred_native_path_string())
+        });
         Some(Self::truncate_terminal_title_part(
             project, /*max_chars*/ 24,
         ))
@@ -765,8 +769,18 @@ impl ChatWidget {
                     }
                 }),
             StatusLineItem::Status => Some(self.run_state_status_text()),
-            StatusLineItem::Permissions => Some(permissions_display(&self.config)),
-            StatusLineItem::ApprovalMode => Some(approval_mode_display(&self.config)),
+            StatusLineItem::Permissions => Some(
+                self.confirmed_permissions
+                    .as_deref()
+                    .map(permissions_display)
+                    .unwrap_or_else(|| "Permissions unknown".into()),
+            ),
+            StatusLineItem::ApprovalMode => Some(
+                self.confirmed_permissions
+                    .as_deref()
+                    .map(ConfirmedPermissions::approval_label)
+                    .unwrap_or_else(|| "Approval mode unknown".into()),
+            ),
             StatusLineItem::UsedTokens => {
                 let usage = self.status_line_total_usage();
                 let total = usage.blended_total();
@@ -1006,7 +1020,7 @@ impl ChatWidget {
     pub(super) fn processing_tier_display_name(&self) -> Option<&str> {
         let id = self.current_service_tier()?;
         self.model_catalog
-            .models
+            .models()
             .iter()
             .find(|preset| preset.model == self.selected_model())
             .and_then(|preset| preset.service_tiers.iter().find(|tier| tier.id == id))
@@ -1245,47 +1259,24 @@ fn matches_window_label(window: &RateLimitWindowDisplay, label: &str) -> bool {
         == Some(label)
 }
 
-pub(super) fn permissions_display(config: &Config) -> String {
-    let active_permission_profile = config.permissions.active_permission_profile();
-    if let Some(active_permission_profile) = active_permission_profile.as_ref()
-        && !active_permission_profile.id.starts_with(':')
+pub(super) fn permissions_display(permissions: &ConfirmedPermissions) -> String {
+    if let Some(active) = &permissions.active
+        && !active.id.starts_with(':')
     {
-        return active_permission_profile.id.clone();
+        return active.id.clone();
     }
-
-    let permission_profile = config.permissions.effective_permission_profile();
-    let summary = summarize_permission_profile(
-        &permission_profile,
-        &PathUri::from_abs_path(&config.cwd),
-        &config.effective_workspace_roots(),
+    let summary = summarize_permission_profile_category(
+        &permissions.profile,
+        &permissions.cwd,
+        &permissions.roots,
     );
-    if let Some(details) = summary.strip_prefix("read-only")
-        && !details.contains("(network access enabled)")
-    {
-        return "Read Only".to_string();
+    match summary.as_str() {
+        "read-only" => "Read Only",
+        "workspace-write" => "Workspace",
+        _ if permissions.profile == PermissionProfile::Disabled => "Full Access",
+        _ => "Custom permissions",
     }
-    if let Some(details) = summary.strip_prefix("workspace-write")
-        && !details.contains("(network access enabled)")
-    {
-        return "Workspace".to_string();
-    }
-    if permission_profile == PermissionProfile::Disabled {
-        return "Full Access".to_string();
-    }
-
-    "Custom permissions".to_string()
-}
-
-fn approval_mode_display(config: &Config) -> String {
-    let approval_policy = AskForApproval::from(config.permissions.approval_policy.value());
-    if approval_policy == AskForApproval::OnRequest {
-        return match config.approvals_reviewer {
-            ApprovalsReviewer::AutoReview => "Approve for me".to_string(),
-            ApprovalsReviewer::User => "Ask for approval".to_string(),
-        };
-    }
-
-    config.permissions.approval_policy.value().to_string()
+    .to_string()
 }
 
 fn parse_items_with_invalids<T>(ids: impl IntoIterator<Item = String>) -> (Vec<T>, Vec<String>)

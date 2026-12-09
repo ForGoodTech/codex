@@ -34,6 +34,7 @@ use crate::noise_channel::NoiseChannelPublicKey;
 use crate::noise_channel::PendingResponderHandshake;
 use crate::noise_channel::noise_channel_prologue;
 use crate::noise_relay::NOISE_RELAY_RESET_REASON;
+use crate::noise_relay::admission::InboundAdmission;
 use crate::noise_relay::executor_stream::ClosedNoiseVirtualStream;
 use crate::noise_relay::executor_stream::NoiseVirtualStream;
 use crate::noise_relay::executor_stream::spawn_noise_virtual_stream;
@@ -48,9 +49,12 @@ use crate::relay_proto::relay_message_frame;
 use crate::server::ConnectionProcessor;
 use crate::telemetry::ExecutorRegistration;
 use crate::websocket_pong_watchdog::WEBSOCKET_PONG_TIMEOUT_REASON;
+use tokio_util::task::TaskTracker;
 
 #[path = "relay_writer.rs"]
 mod writer;
+
+pub(crate) use writer::OutgoingFrame;
 
 const RELAY_MESSAGE_FRAME_VERSION: u32 = 1;
 const MAX_ACTIVE_NOISE_RELAY_STREAMS: usize = 128;
@@ -517,6 +521,7 @@ pub(crate) async fn run_multiplexed_environment<T, E, V, H>(
     executor_registration_id: String,
     identity: NoiseChannelIdentity,
     validator: V,
+    admission: Option<InboundAdmission>,
 ) -> RendezvousDisconnectReason
 where
     T: Sink<Message, Error = E> + Stream<Item = Result<Message, E>> + Unpin + Send + 'static,
@@ -532,7 +537,8 @@ where
         ExecutorRegistration::new(environment_id.clone(), executor_registration_id.clone())
             .map(Arc::new);
     let (websocket_sink, mut websocket_stream) = stream.split();
-    let (physical_outgoing_tx, physical_outgoing_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let (physical_outgoing_tx, physical_outgoing_rx) =
+        mpsc::channel::<OutgoingFrame>(CHANNEL_CAPACITY);
     let (closed_stream_tx, mut closed_stream_rx) =
         mpsc::channel::<ClosedNoiseVirtualStream>(MAX_ACTIVE_NOISE_RELAY_STREAMS);
     let (pong_tx, pong_rx) = mpsc::channel(1);
@@ -545,6 +551,11 @@ where
     let mut streams: HashMap<String, NoiseVirtualStream<H>> = HashMap::new();
     let mut pending_handshakes: HashMap<String, PendingHandshake> = HashMap::new();
     let mut validation_tasks: JoinSet<HarnessKeyValidationResult> = JoinSet::new();
+    let stream_tasks = admission.as_ref().map(|_| TaskTracker::new());
+    let shutdown = admission
+        .as_ref()
+        .map(|a| a.shutdown.clone())
+        .unwrap_or_default();
     let mut failed_handshakes = 0usize;
     let mut handshake_cooldown_until = None;
     let mut next_validation_id = 0u64;
@@ -589,6 +600,7 @@ where
     loop {
         // Registry calls run separately so a slow check does not block the relay.
         let frame = tokio::select! {
+            _ = shutdown.cancelled() => break,
             writer_result = &mut physical_writer_task => {
                 match writer_result {
                     Ok(reason) => disconnect_reason = reason,
@@ -654,7 +666,7 @@ where
                                     response,
                                 );
                                 let _ = physical_outgoing_tx.try_send(
-                                    encode_relay_message_frame(&frame),
+                                    OutgoingFrame::control(encode_relay_message_frame(&frame)),
                                 );
                             } else {
                                 send_reset(&physical_outgoing_tx, validation_result.stream_id);
@@ -694,13 +706,19 @@ where
                         );
                         // Do not leave a half-open stream if the handshake reply
                         // cannot be queued immediately.
-                        if let Err(error) = physical_outgoing_tx.try_send(encode_relay_message_frame(&response)) {
-                            let reason = match error {
-                                mpsc::error::TrySendError::Full(_) => "response_queue_full",
-                                mpsc::error::TrySendError::Closed(_) => "response_queue_closed",
-                            };
-                            record_diagnostic(&validation_result.stream_id, reason, None);
-                            break;
+                        let frame = OutgoingFrame::control(encode_relay_message_frame(&response));
+                        match physical_outgoing_tx.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                // Decline this stream before activation. Existing streams
+                                // can still drain as soon as the socket becomes writable.
+                                record_diagnostic(&validation_result.stream_id, "response_queue_full", None);
+                                continue;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                record_diagnostic(&validation_result.stream_id, "response_queue_closed", None);
+                                break;
+                            }
                         }
                         info!(
                             noise_event = "handshake",
@@ -715,8 +733,8 @@ where
                         streams.insert(
                             validation_result.stream_id.clone(),
                             spawn_noise_virtual_stream(
-                                validation_result.stream_id,
-                                validation_result.validation_id,
+                                ClosedNoiseVirtualStream { stream_id: validation_result.stream_id, instance_id: validation_result.validation_id },
+                                stream_tasks.as_ref(),
                                 handler.clone(),
                                 physical_outgoing_tx.clone(),
                                 closed_stream_tx.clone(),
@@ -724,6 +742,9 @@ where
                                 executor_registration.clone(),
                             ),
                         );
+                        if let Some(admission) = &admission {
+                            admission.authorized.notify_one();
+                        }
                     }
                     Some(Err(error)) => {
                         warn!("Noise relay harness key validation task failed: {error}");
@@ -815,6 +836,15 @@ where
                     send_reset(&physical_outgoing_tx, stream_id);
                     continue;
                 }
+                let handshake_permit = if let Some(admission) = &admission {
+                    let Some(permit) = admission.budget.try_admit() else {
+                        send_reset(&physical_outgoing_tx, stream_id);
+                        continue;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
                 let prologue =
                     noise_channel_prologue(&environment_id, &executor_registration_id, &stream_id);
                 let request = match frame.into_handshake_payload() {
@@ -880,6 +910,7 @@ where
                 // Failed validation leaves no transport state. Preserve the
                 // trusted registry status for request-scoped rejection handling.
                 validation_tasks.spawn(async move {
+                    let _handshake_permit = handshake_permit;
                     let result = match timeout(
                         HARNESS_KEY_VALIDATION_TIMEOUT,
                         validator.validate_harness_key(
@@ -954,7 +985,13 @@ where
     for (_stream_id, stream) in streams {
         stream.disconnect();
     }
-    // Dropping the JoinSet aborts any registry checks still running.
+    // Reporters must not block on a closed physical connection while handlers drain.
+    drop(closed_stream_rx);
+    if let Some(stream_tasks) = stream_tasks {
+        validation_tasks.shutdown().await;
+        stream_tasks.close();
+        stream_tasks.wait().await;
+    }
     if !physical_writer_task.is_finished() {
         physical_writer_task.abort();
         let _ = physical_writer_task.await;
@@ -1072,9 +1109,10 @@ fn classify_harness_key_validation_error(error: &ExecServerError) -> (&'static s
 
 /// Queue a best-effort reset without blocking the shared websocket loop.
 /// Reset reasons are relay control data and are not treated as trusted text.
-fn send_reset(physical_outgoing_tx: &mpsc::Sender<Vec<u8>>, stream_id: String) {
+fn send_reset(physical_outgoing_tx: &mpsc::Sender<OutgoingFrame>, stream_id: String) {
     let reset = RelayMessageFrame::reset(stream_id, NOISE_RELAY_RESET_REASON.to_string());
-    let _ = physical_outgoing_tx.try_send(encode_relay_message_frame(&reset));
+    let _ =
+        physical_outgoing_tx.try_send(OutgoingFrame::control(encode_relay_message_frame(&reset)));
 }
 
 #[cfg(test)]
@@ -1259,6 +1297,7 @@ mod tests {
             "test-registration".to_string(),
             NoiseChannelIdentity::generate()?,
             AllowHarnessKeyValidator,
+            /*admission*/ None,
         ));
 
         assert!(matches!(outbound_rx.next().await, Some(Message::Ping(_))));

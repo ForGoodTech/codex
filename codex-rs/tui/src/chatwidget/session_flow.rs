@@ -97,11 +97,12 @@ impl ChatWidget {
         if previous_thread_id != Some(session.thread_id) || self.cloud_picker_selection.is_some() {
             self.dismiss_stale_model_picker();
         }
-        let connector_scope_changed = previous_thread_id != Some(session.thread_id)
-            || self.config.cwd.as_path() != session.cwd.as_path();
+        let cwd_changed = self.current_cwd != session.cwd;
+        let connector_scope_changed = previous_thread_id != Some(session.thread_id) || cwd_changed;
         self.thread_id = Some(session.thread_id);
         self.read_only_history = session.read_only_history;
         self.thread_settings_confirmed = session.thread_settings_confirmed;
+        self.confirmed_permissions = session.confirmed_permissions.clone();
         self.sync_context_window_visibility();
         self.daybreak_enabled = self.config.features.enabled(Feature::CliDaybreak)
             && session.daybreak_enabled
@@ -122,8 +123,10 @@ impl ChatWidget {
             .set_voice_command_enabled(self.realtime_conversation_available_for_thread);
         self.bottom_pane
             .set_queue_submissions(/*queue_submissions*/ false);
+        self.set_model_provider(&session.model_provider_id);
         if previous_thread_id != self.thread_id {
-            if (previous_thread_id.is_some() || self.config.cwd != session.cwd)
+            if self.model_popup_request_id.is_none()
+                && (previous_thread_id.is_some() || cwd_changed)
                 && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
             {
                 self.refresh_account_scoped_models();
@@ -132,6 +135,7 @@ impl ChatWidget {
             self.automatic_model_switch_state =
                 backend_banners::AutomaticModelSwitchState::default();
             self.review.recent_auto_review_denials = RecentAutoReviewDenials::default();
+            self.dismiss_status_view();
             self.clear_thread_usage_state();
         }
         let has_turn_history =
@@ -146,11 +150,12 @@ impl ChatWidget {
         self.update_collaboration_mode_indicator();
         self.forked_from = session.forked_from_id;
         self.current_rollout_path = session.rollout_path.clone();
-        self.primary_environment_cwd
-            .clone_from(&session.primary_environment_cwd);
-        self.current_cwd = Some(session.cwd.to_path_buf());
-        self.config.cwd = session.cwd.clone();
-        self.config.model_provider_id = session.model_provider_id.clone();
+        self.default_environment_cwd
+            .clone_from(&session.default_environment_cwd);
+        self.current_cwd = session.cwd.clone();
+        if let Ok(native_cwd) = session.cwd.to_abs_path() {
+            self.config.cwd = native_cwd;
+        }
         if previous_thread_id.is_none()
             && let Some(event) = crate::app::provider::refresh_list_if_present(self)
         {
@@ -160,11 +165,12 @@ impl ChatWidget {
         if connector_scope_changed {
             self.invalidate_connector_scope();
         }
-        let runtime_workspace_roots = session.runtime_workspace_roots.clone();
-        self.config.workspace_roots = runtime_workspace_roots.clone();
-        self.config
-            .permissions
-            .set_workspace_roots(runtime_workspace_roots);
+        self.current_workspace_roots
+            .clone_from(&session.runtime_workspace_roots);
+        crate::session_state::sync_local_workspace_roots(
+            &mut self.config,
+            &self.current_workspace_roots,
+        );
         self.config.service_tier = session.service_tier.clone();
         self.effective_service_tier = session.service_tier.clone();
         if let Err(err) = self
@@ -178,7 +184,10 @@ impl ChatWidget {
                 Constrained::allow_only(session.approval_policy.to_core());
         }
         let permission_snapshot = PermissionProfileSnapshot::from_session_snapshot(
-            session.permission_profile.clone(),
+            crate::session_state::display_profile_for_roots(
+                session.permission_profile.clone(),
+                &session.runtime_workspace_roots,
+            ),
             session.active_permission_profile.clone(),
         );
         let permission_sync = self
@@ -276,7 +285,7 @@ impl ChatWidget {
         if self.daybreak_enabled && previous_thread_id != self.thread_id {
             self.add_info_message("Daybreak is on for new turns.".into(), /*hint*/ None);
         }
-        self.transcript.saw_copy_source_this_turn = false;
+        self.transcript.committed_turn_response = None;
         self.refresh_skills_for_current_cwd(/*force_reload*/ true);
         self.refresh_connector_mentions(/*force_refresh*/ false);
         let initial_user_message_pending = self.initial_user_message.is_some();
@@ -373,6 +382,7 @@ impl ChatWidget {
         self.turn_lifecycle.reset_thread();
         self.review = Default::default();
         self.transcript.take_active_cell();
+        self.transcript.pending_command_rows.clear();
         self.transcript.reset_copy_history();
         self.transcript.reset_turn_flags();
         for turn in retained_turns {

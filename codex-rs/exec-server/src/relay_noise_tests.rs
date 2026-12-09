@@ -164,6 +164,7 @@ async fn missing_pong_disconnects_physical_relay() -> Result<()> {
             calls: Arc::new(AtomicUsize::new(0)),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     assert_eq!(
@@ -195,6 +196,7 @@ async fn pong_keeps_physical_relay_connected() -> Result<()> {
             calls: Arc::new(AtomicUsize::new(0)),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     timeout(Duration::from_secs(1), async {
@@ -307,6 +309,7 @@ async fn processor_exit_resets_noise_harness_stream() -> Result<()> {
             calls: Arc::new(AtomicUsize::new(0)),
             release,
         },
+        /*admission*/ None,
     )));
     let mut connection = noise_harness_connection_from_websocket_with_readiness(
         harness_websocket,
@@ -375,6 +378,7 @@ async fn pending_harness_key_validation_does_not_block_new_handshakes() -> Resul
             calls: Arc::clone(&calls),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     for stream_id in ["stream-1", "stream-2"] {
@@ -429,6 +433,7 @@ async fn duplicate_handshakes_pause_admission_without_disconnecting() -> Result<
             calls: Arc::clone(&calls),
             release: Arc::clone(&release),
         },
+        /*admission*/ None,
     ));
 
     let stream_id = "stream-1";
@@ -538,6 +543,7 @@ async fn oversized_harness_authorization_is_rejected_before_validation() -> Resu
             calls: Arc::clone(&calls),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     let stream_id = "stream-1";
@@ -617,6 +623,7 @@ async fn malformed_handshakes_preserve_active_streams_and_admission_recovers() -
                 },
                 timeout_started: Arc::clone(&timeout_started),
             },
+            /*admission*/ None,
         )
         .with_subscriber(subscriber),
     ));
@@ -896,6 +903,7 @@ async fn early_data_during_validation_pauses_admission_without_disconnecting() -
             calls: Arc::new(AtomicUsize::new(0)),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     for attempt in 0..MAX_FAILED_NOISE_HANDSHAKES {
@@ -928,5 +936,100 @@ async fn early_data_during_validation_pauses_admission_without_disconnecting() -
         timeout(Duration::from_secs(1), environment_task).await??,
         RendezvousDisconnectReason::PeerClose,
     );
+    Ok(())
+}
+
+type Harness = WebSocketStream<tokio::io::DuplexStream>;
+
+async fn start_stream(
+    socket: &mut Harness,
+    stream: &str,
+    identity: &NoiseChannelIdentity,
+    validator: &Notify,
+) -> Result<InitiatorHandshake> {
+    let prologue = noise_channel_prologue(ENVIRONMENT_ID, EXECUTOR_REGISTRATION_ID, stream);
+    let (handshake, request) = InitiatorHandshake::start(
+        &NoiseChannelIdentity::generate()?,
+        &identity.public_key(),
+        &prologue,
+        b"authorization",
+    )?;
+    validator.notify_one();
+    let frame = RelayMessageFrame::handshake(stream.to_owned(), request);
+    socket
+        .send(Message::Binary(encode_relay_message_frame(&frame).into()))
+        .await?;
+    Ok(handshake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_on_one_stream_leaves_room_for_a_new_handshake() -> Result<()> {
+    // Each echo fits in one Noise record but exceeds the pipe capacity. With
+    // the reader paused, the first echo stalls in the physical writer.
+    let (client, server) = tokio::io::duplex(512);
+    let ((mut socket, _), executor) = tokio::try_join!(
+        tokio_tungstenite::client_async("ws://localhost", client),
+        accept_async(server),
+    )?;
+    let identity = NoiseChannelIdentity::generate()?;
+    let release = Arc::new(Notify::new());
+    let _task = AbortOnDropHandle::new(tokio::spawn(run_multiplexed_environment(
+        executor,
+        EchoMessages,
+        ENVIRONMENT_ID.to_string(),
+        EXECUTOR_REGISTRATION_ID.to_string(),
+        identity.clone(),
+        BlockingValidator {
+            calls: Arc::new(AtomicUsize::new(0)),
+            release: release.clone(),
+        },
+        /*admission*/ None,
+    )));
+    let handshake = start_stream(&mut socket, "busy", &identity, &release).await?;
+    let mut busy = handshake.finish(
+        &next_relay_frame(&mut socket)
+            .await?
+            .into_handshake_payload()?,
+    )?;
+    let payload = frame_jsonrpc_message(&JSONRPCMessage::Response(JSONRPCResponse {
+        id: RequestId::Integer(1),
+        result: serde_json::Value::String("x".repeat(1024)),
+    }))?;
+    let count = crate::connection::CHANNEL_CAPACITY as u32 + 2;
+    for seq in 0..count {
+        let frame = RelayMessageFrame::data(
+            "busy".to_string(),
+            seq,
+            busy.encrypt(&payload)?,
+            /*trace*/ None,
+        );
+        socket
+            .send(Message::Binary(encode_relay_message_frame(&frame).into()))
+            .await?;
+    }
+    // Advance paused time only after all runnable tasks have yielded on I/O.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut joining = Some(start_stream(&mut socket, "joining", &identity, &release).await?);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let mut received = 0;
+    while received < count || joining.is_some() {
+        let frame = timeout(Duration::from_secs(1), next_relay_frame(&mut socket)).await??;
+        if frame.stream_id == "joining" {
+            // At most one record being flushed and one waiting in the FIFO.
+            assert!(received <= 2, "handshake waited behind {received} records");
+            joining
+                .take()
+                .expect("one handshake")
+                .finish(&frame.into_handshake_payload()?)?;
+        } else {
+            assert_eq!(frame.stream_id, "busy");
+            let data = frame.into_data()?;
+            assert_eq!(data.seq, received);
+            assert_eq!(busy.decrypt(&data.payload)?, payload);
+            received += 1;
+        }
+    }
+    assert_eq!(received, count);
     Ok(())
 }

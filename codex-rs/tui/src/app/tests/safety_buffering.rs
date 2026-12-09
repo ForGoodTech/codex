@@ -103,8 +103,7 @@ fn submit_prompt(app: &mut App, prompt: &str) {
 
 fn drain_active_thread_events(app: &mut App) {
     while let Some(event) = app
-        .active_thread_rx
-        .as_mut()
+        .active_thread_rx_mut()
         .and_then(|receiver| receiver.try_recv().ok())
     {
         app.handle_thread_event_now(event);
@@ -140,7 +139,7 @@ async fn next_turn_started(
     }
 }
 
-pub(super) async fn wait_for_turn_completed(
+pub(in crate::app) async fn wait_for_turn_completed(
     app: &mut App,
     app_server: &mut AppServerSession,
     thread_id: ThreadId,
@@ -372,7 +371,7 @@ async fn embedded_session_switch_routes_background_approval_and_restores_draft()
     app.start_agents_overview_session(
         &mut tui,
         &mut server,
-        Some(cwd.clone().abs()),
+        Some(cwd.clone()),
         /*managed_worktree*/ None,
         /*startup_draft*/ None,
     )
@@ -387,7 +386,7 @@ async fn embedded_session_switch_routes_background_approval_and_restores_draft()
     app.start_agents_overview_session(
         &mut tui,
         &mut server,
-        Some(cwd.abs()),
+        Some(cwd),
         /*managed_worktree*/ None,
         /*startup_draft*/ None,
     )
@@ -547,15 +546,18 @@ stream_max_retries = 0
             crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
         )
         .await?;
-    for cwd in [&app.config.cwd, &other.session.cwd] {
+    for cwd in [
+        app.config.cwd.to_path_buf(),
+        other.session.cwd.to_path_buf(),
+    ] {
         crate::legacy_core::config::set_project_trust_level(
             app.config.codex_home.as_path(),
-            cwd.as_path(),
+            &cwd,
             codex_protocol::config_types::TrustLevel::Trusted,
         )
         .map_err(std::io::Error::other)?;
     }
-    app.thread_event_channels.insert(
+    app.threads.thread_event_channels.insert(
         other_id,
         ThreadEventChannel::new_with_session(
             THREAD_EVENT_CHANNEL_CAPACITY,
@@ -568,7 +570,7 @@ stream_max_retries = 0
         Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, other_id)).await?;
     } else {
         Box::pin(app.select_agent_thread(&mut tui, &mut app_server, other_id)).await?;
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -597,10 +599,13 @@ stream_max_retries = 0
         app.handle_backend_event(&app_server, event).await;
         if let Some(client_id) = committed_id {
             let saved_input = if via_overview {
-                assert!(!app.thread_event_channels.contains_key(&thread_id));
+                assert!(!app.threads.thread_event_channels.contains_key(&thread_id));
                 app.agents_overview.input_states.get(&thread_id).cloned()
             } else {
-                let store = app.thread_event_channels[&thread_id].store.lock().await;
+                let store = app.threads.thread_event_channels[&thread_id]
+                    .store
+                    .lock()
+                    .await;
                 assert!(store.buffer.is_empty());
                 store.input_state.clone()
             };
@@ -639,7 +644,10 @@ stream_max_retries = 0
         AppServerRequestId::Integer(next_request_id + 1)
     );
     {
-        let store = app.thread_event_channels[&thread_id].store.lock().await;
+        let store = app.threads.thread_event_channels[&thread_id]
+            .store
+            .lock()
+            .await;
         assert_eq!(store.active_turn_id.as_deref(), Some(turn_id.as_str()));
         assert_eq!(
             store.pending_interrupt_turn_id.as_deref(),
@@ -661,7 +669,7 @@ stream_max_retries = 0
 
     wait_for_turn_completed(&mut app, &mut app_server, thread_id).await;
     assert_eq!(
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -801,6 +809,7 @@ async fn run_safety_retry(
         model.tool_mode = Some(ToolMode::Direct);
         if scenario == SafetyRetryScenario::UnsupportedPermissions && model.slug == FASTER_MODEL {
             model.available_access_programs = Some(ModelAccessPrograms {
+                daybreak_availability: Default::default(),
                 cyber: vec![CyberAccessProgram::Standard],
             });
         }
@@ -847,6 +856,8 @@ goals = true
                 .cloned()
                 .map(Into::into)
                 .collect(),
+            // This scenario switches the thread to OpenAI before retrying.
+            Some("openai".to_string()),
         ));
     }
     app.config.model_catalog = Some(model_catalog);

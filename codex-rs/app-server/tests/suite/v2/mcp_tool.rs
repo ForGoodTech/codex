@@ -1490,6 +1490,9 @@ impl ServerHandler for ToolAppsMcpServer {
                 "codex_request_type": "approval_request",
                 "codex_approval_kind": "mcp_tool_call",
                 "codex_strict_auto_review": true,
+                "callId": context.meta.0.0.get("callId")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("strict approval request has a host call ID"),
                 "tool_name": request.name,
                 "tool_params": request.arguments,
                 "x-codex-turn-metadata": turn_metadata,
@@ -1726,7 +1729,7 @@ async fn serve_environment_until_shutdown(
     }
 }
 
-async fn wait_for_mcp_tool_call_completed(
+pub(super) async fn wait_for_mcp_tool_call_completed(
     mcp: &mut TestAppServer,
     call_id: &str,
 ) -> Result<ItemCompletedNotification> {

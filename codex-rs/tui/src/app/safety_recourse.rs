@@ -35,7 +35,7 @@ pub(super) async fn continue_with_rewrite(
     let mut attached_fork = None;
     let result = async {
         ensure!(
-            !app.pending_server_profiles.contains_key(&thread_id),
+            !app.threads.pending_server_profiles.contains_key(&thread_id),
             "permissions are still updating"
         );
         let source = app_server
@@ -60,6 +60,7 @@ pub(super) async fn continue_with_rewrite(
             .fork_thread_at(
                 &app.local_settings,
                 config.clone(),
+                Some(app.chat_widget.session_workspace_roots()),
                 thread_id,
                 /*last_turn_id*/ None,
                 /*before_turn_id*/ Some(turn_id.clone()),
