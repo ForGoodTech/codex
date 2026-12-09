@@ -1,0 +1,109 @@
+name: Upgrade Codex
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions: {}
+
+concurrency:
+  group: surestinfo-codex-upgrade
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'ForGoodTech/codex' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.release.outputs.release }}
+      upstream-commit: ${{ steps.source.outputs.upstream_commit }}
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Find the latest official stable release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN_CONFIGURED: ${{ secrets.CODEX_UPGRADE_PUSH_TOKEN != '' }}
+        run: bash ext/codex-upgrade/upgrade.sh plan
+
+      - name: Prepare the official release source
+        id: source
+        if: steps.release.outputs.release != ''
+        shell: bash
+        env:
+          CODEX_RELEASE: ${{ steps.release.outputs.release }}
+        run: bash ext/codex-upgrade/upgrade.sh prepare
+
+      - name: Install Linux build dependencies
+        if: steps.release.outputs.release != ''
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake libasound2-dev libcap-dev libssl-dev lld pkg-config
+
+      - name: Set up the official release's V8 dependency
+        if: steps.release.outputs.release != ''
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: Build Codex and export the app-server protocol
+        if: steps.release.outputs.release != ''
+        shell: bash
+        env:
+          CODEX_RELEASE: ${{ steps.release.outputs.release }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/codex-target
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          RUSTFLAGS: -C link-arg=-fuse-ld=lld
+        run: bash ext/codex-upgrade/upgrade.sh export
+
+      - name: Upload the upgrade patch
+        if: steps.release.outputs.release != ''
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: codex-upgrade-patch
+          path: ${{ runner.temp }}/codex-upgrade.patch
+          if-no-files-found: error
+
+  propose:
+    needs: build
+    if: needs.build.outputs.release != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the same fork revision
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download the upgrade patch
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: codex-upgrade-patch
+          path: ${{ runner.temp }}
+
+      - name: Open the draft upgrade pull request
+        shell: bash
+        env:
+          CODEX_RELEASE: ${{ needs.build.outputs.release }}
+          UPSTREAM_COMMIT: ${{ needs.build.outputs.upstream-commit }}
+          GH_TOKEN: ${{ github.token }}
+          CODEX_UPGRADE_PUSH_TOKEN: ${{ secrets.CODEX_UPGRADE_PUSH_TOKEN }}
+        run: bash ext/codex-upgrade/upgrade.sh publish
