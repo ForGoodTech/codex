@@ -34,6 +34,17 @@
       ],
       "type": "object"
     },
+    "AccountVoiceSettingsWriteParams": {
+      "properties": {
+        "voice": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "voice"
+      ],
+      "type": "object"
+    },
     "AddCreditsNudgeCreditType": {
       "enum": [
         "credits",
@@ -115,7 +126,7 @@
       ]
     },
     "ApprovalsReviewer": {
-      "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Defaults to `user`. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
+      "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Eligible OpenAI sessions default to `auto_review`. `user` requests manual review. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
       "enum": [
         "user",
         "auto_review",
@@ -269,6 +280,17 @@
             "profile": {
               "type": "string"
             },
+            "providerId": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BedrockProviderId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to Amazon Bedrock Mantle when omitted."
+            },
             "region": {
               "type": "string"
             },
@@ -290,6 +312,17 @@
         },
         {
           "properties": {
+            "providerId": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BedrockProviderId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to Amazon Bedrock Mantle when omitted."
+            },
             "region": {
               "type": "string"
             },
@@ -1913,7 +1946,7 @@
       "type": "object"
     },
     "GatewayOAuthLoginParams": {
-      "description": "Authorize a configured provider without changing the default or any thread's provider.",
+      "description": "Authorize a configured service without changing the selected model provider.",
       "properties": {
         "deviceAuth": {
           "description": "Select device authorization when the server advertises support for it.",
@@ -1925,6 +1958,17 @@
             "string",
             "null"
           ]
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GatewayOAuthTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Available only on `--startup-oauth`. Mutually exclusive with `modelProvider`."
         }
       },
       "type": "object"
@@ -1941,6 +1985,26 @@
         }
       },
       "type": "object"
+    },
+    "GatewayOAuthTarget": {
+      "description": "An explicit service to authorize instead of the selected model provider.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "configServer"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "ConfigServerGatewayOAuthTarget",
+          "type": "object"
+        }
+      ]
     },
     "GcpProviderId": {
       "enum": [
@@ -1983,7 +2047,7 @@
       "type": "object"
     },
     "GetAccountRateLimitsParams": {
-      "description": "Usage-read capabilities of the requesting client, never inferred from its experiment arm.",
+      "description": "Provider selection and client capabilities for an account rate-limit read.",
       "properties": {
         "excludeResetCreditDetails": {
           "description": "Skip the separate reset-credit detail lookup for background usage polls. The usage response still includes the available count; omitted/false preserves detailed reads.",
@@ -1992,6 +2056,13 @@
         "supportsLunaReserve": {
           "description": "The client supports automatic Luna Reserve fallback. For eligible ChatGPT CLI users, allow the backend to record experiment exposure after ordinary usage is blocked.",
           "type": "boolean"
+        },
+        "threadId": {
+          "description": "Use the loaded thread's provider for this account-wide read. Omit for the default provider.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -2007,6 +2078,73 @@
         }
       },
       "type": "object"
+    },
+    "GuardianRootEvidence": {
+      "additionalProperties": false,
+      "description": "Parent evidence is scoped to this review. Inject the worker history with thread/inject_items.",
+      "properties": {
+        "messages": {
+          "description": "Bounded parent messages in recorded order.",
+          "items": {
+            "$ref": "#/definitions/GuardianRootEvidenceMessage"
+          },
+          "type": "array"
+        },
+        "missingAssistantContext": {
+          "type": "boolean"
+        },
+        "missingUserInstructions": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "messages",
+        "missingAssistantContext",
+        "missingUserInstructions"
+      ],
+      "type": "object"
+    },
+    "GuardianRootEvidenceMessage": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "role": {
+              "enum": [
+                "user"
+              ],
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "role": {
+              "enum": [
+                "assistant"
+              ],
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "HookMigration": {
       "properties": {
@@ -2131,6 +2269,13 @@
     },
     "ListMcpServerStatusParams": {
       "properties": {
+        "connectorId": {
+          "description": "Return only tools whose `_meta.connector_id` or `_meta.connectorId` equals this ID. Selected servers with no matching tools still appear on the page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cursor": {
           "description": "Opaque pagination cursor returned by a previous call.",
           "type": [
@@ -2356,6 +2501,17 @@
             "apiKey": {
               "type": "string"
             },
+            "providerId": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BedrockProviderId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to Amazon Bedrock Mantle when omitted."
+            },
             "region": {
               "type": "string"
             },
@@ -2380,6 +2536,17 @@
           "properties": {
             "accessKeyId": {
               "type": "string"
+            },
+            "providerId": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BedrockProviderId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to Amazon Bedrock Mantle when omitted."
             },
             "region": {
               "type": "string"
@@ -3818,46 +3985,6 @@
       "enum": [
         "text",
         "audio"
-      ],
-      "type": "string"
-    },
-    "RealtimeVoice": {
-      "enum": [
-        "alloy",
-        "arbor",
-        "ash",
-        "aube",
-        "ballad",
-        "breeze",
-        "bubbie",
-        "cedar",
-        "coral",
-        "cove",
-        "echo",
-        "ember",
-        "haetsal",
-        "hanul",
-        "himari",
-        "juniper",
-        "leher",
-        "maple",
-        "marin",
-        "miko",
-        "neer",
-        "porto",
-        "rindo",
-        "rio",
-        "rivage",
-        "sage",
-        "selva",
-        "shimmer",
-        "sol",
-        "sonna",
-        "spruce",
-        "tinta",
-        "vale",
-        "verse",
-        "viola"
       ],
       "type": "string"
     },
@@ -5630,6 +5757,16 @@
     },
     "ThreadDeleteParams": {
       "properties": {
+        "savedSideChatIds": {
+          "description": "Verified saved TUI side chats to include in the same deletion.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "threadId": {
           "type": "string"
         }
@@ -5897,14 +6034,34 @@
       "type": "string"
     },
     "ThreadGuardianReviewParams": {
-      "description": "Calling `thread/guardianReview` subscribes the connection to the thread. The subscription remains after the review completes, keeping the thread loaded until the client calls `thread/unsubscribe` or disconnects. Sequential calls on the same loaded thread can reuse Guardian history across direct reviews and live approvals. The reviewer keeps a separate conversation from the actor and follows the parent thread's normal persistence settings. A retry evaluates the final call again under the current policy.",
+      "description": "Calling `thread/guardianReview` subscribes the connection to the thread. The subscription remains after the review completes, keeping the thread loaded until the client calls `thread/unsubscribe` or disconnects. Sequential calls on the same loaded thread can reuse Guardian history across direct reviews and live approvals. The reviewer keeps a separate conversation from the actor and follows the parent thread's normal persistence settings. A retry evaluates the supplied call again under the current policy.",
       "properties": {
+        "rootEvidence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GuardianRootEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Supply parent evidence for the injected worker history on an ephemeral thread."
+        },
         "threadId": {
           "type": "string"
+        },
+        "toolCall": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResponseItem"
+            }
+          ],
+          "description": "A plaintext Responses API function_call or custom_tool_call to assess against the idle thread's history. The call is neither appended nor executed."
         }
       },
       "required": [
-        "threadId"
+        "threadId",
+        "toolCall"
       ],
       "type": "object"
     },
@@ -6942,7 +7099,7 @@
               "$ref": "#/definitions/RealtimeOutputModality"
             }
           ],
-          "description": "Selects text or audio output for the realtime session. Transport and voice stay independent so clients can choose how they connect separately from what the model emits."
+          "description": "Selects text or audio output for the realtime session."
         },
         "prompt": {
           "type": [
@@ -6993,16 +7150,6 @@
             }
           ],
           "description": "Overrides the configured realtime protocol version for this session only."
-        },
-        "voice": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/RealtimeVoice"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "voiceSessionId": {
           "description": "Client-generated identifier for the product voice session. This is distinct from `realtimeSessionId`.",
@@ -7338,6 +7485,13 @@
             "null"
           ]
         },
+        "model": {
+          "description": "Override the model for this sample. Omit or pass `null` to inherit the source thread's model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "prompt": {
           "type": "string"
         },
@@ -7350,6 +7504,10 @@
             "object",
             "null"
           ]
+        },
+        "stream": {
+          "description": "Send provisional assistant text via `thread/sample/textDelta` before the RPC completes.",
+          "type": "boolean"
         },
         "threadId": {
           "type": "string"
@@ -7906,6 +8064,13 @@
             "null"
           ]
         },
+        "daybreakProgramPropagationEnrolled": {
+          "description": "False opts this new root out of Daybreak propagation unless managed policy requires it. Omitted, null, or true uses the configured enrollment rule.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "developerInstructions": {
           "type": [
             "string",
@@ -7923,7 +8088,7 @@
           ]
         },
         "environments": {
-          "description": "Optional sticky environments for this thread.\n\nOmitted selects the default environment when environment access is enabled. Empty disables environment access for turns that do not provide a turn override. Non-empty selects the first environment as the current turn environment.",
+          "description": "Optional sticky environments for this thread.\n\nOmitted selects the default environment when environment access is enabled. Empty disables environment access for turns that do not provide a turn override. Only a sole selection is the default.",
           "items": {
             "$ref": "#/definitions/TurnEnvironmentParams"
           },
@@ -8323,7 +8488,7 @@
           "additionalProperties": {
             "$ref": "#/definitions/AdditionalContextEntry"
           },
-          "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
+          "description": "Client-provided context fragments keyed by an opaque source identifier. Omit this field or pass `null` to keep the current set. Pass a map to replace the set when the input is delivered, or `{}` to clear it. Clearing the set leaves previously recorded messages in the conversation history.",
           "type": [
             "object",
             "null"
@@ -8408,7 +8573,7 @@
           "description": "Override the reasoning effort for this turn and subsequent turns."
         },
         "environments": {
-          "description": "Optional environments for this turn and subsequent turns.\n\nOmitted uses the thread sticky environments. Empty disables environment access for this turn. Non-empty selects the first environment as the current turn environment for this turn.",
+          "description": "Optional environments for this turn and subsequent turns.\n\nOmitted uses the thread sticky environments. Empty disables environment access for this turn. Only a sole selection is the default.",
           "items": {
             "$ref": "#/definitions/TurnEnvironmentParams"
           },
@@ -8575,7 +8740,7 @@
           "additionalProperties": {
             "$ref": "#/definitions/AdditionalContextEntry"
           },
-          "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
+          "description": "Client-provided context fragments keyed by an opaque source identifier. Omit this field or pass `null` to keep the current set. Pass a map to replace the set when the input is delivered, or `{}` to clear it. Clearing the set leaves previously recorded messages in the conversation history.",
           "type": [
             "object",
             "null"
@@ -10669,7 +10834,7 @@
       "type": "object"
     },
     {
-      "description": "Review the idle thread's final injected exec_command without executing it.",
+      "description": "Assess a supplied tool call against an idle thread's history without executing it.",
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"
@@ -12935,6 +13100,53 @@
         "method"
       ],
       "title": "Account/usage/readRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "account/voiceSettings/read"
+          ],
+          "title": "Account/voiceSettings/readRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "id",
+        "method"
+      ],
+      "title": "Account/voiceSettings/readRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "account/voiceSettings/write"
+          ],
+          "title": "Account/voiceSettings/writeRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/AccountVoiceSettingsWriteParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Account/voiceSettings/writeRequest",
       "type": "object"
     },
     {
