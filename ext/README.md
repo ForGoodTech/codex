@@ -27,13 +27,25 @@ official upstream release.
 ## Upgrade Codex
 
 Open the fork's [Actions tab](https://github.com/ForGoodTech/codex/actions),
-select **Upgrade Codex**, and click **Run workflow** on `main`. The workflow
-also checks for a stable release every six hours. The run summary links to the
-draft PR containing the official source, updated Docker release references,
-and the generated protocol snapshot. Review the source and the separate fork
-changes commit under **Commits**, mark the PR **Ready for review**, and merge
-it when the changes and checks are ready.
-The workflow reuses an existing PR for the same release, including a closed PR.
+select **Upgrade Codex → Run workflow** on `main`, and choose **prepare**.
+The scheduled check also prepares a candidate every six hours when there is a
+new stable release. Preparation replays the fork commits onto the official
+upstream tag, updates the Docker defaults, builds Codex, and commits the new
+protocol snapshot at the tip.
+
+The run summary shows the replayed commits and links to a draft review PR.
+Its base is the rebased fork tip before the new Docker and export commits,
+so **Files changed** shows the changes made for this release. As the fork
+owner, click **Ready for review**, then **Files changed → Review changes →
+Approve → Submit review**. Leave the PR open for publishing. The workflow
+reuses an existing review PR for the same release and starting `main` commit.
+
+Return to **Upgrade Codex → Run workflow** on `main`, select **publish**,
+and enter the approved review PR number. Publishing verifies the approval
+and build record for the exact candidate, archives the previous `main` tip,
+tags the new pin, moves `main` to the rebased candidate, and closes the
+review PR. If `main` has moved since preparation, prepare and review a new
+candidate from the current `main`.
 
 Before the first upgrade, create a
 [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new)
@@ -41,7 +53,8 @@ with **Only select repositories** set to `ForGoodTech/codex` and **Read and writ
 access for **Contents** and **Workflows**. Save it as a repository Actions secret
 named `CODEX_UPGRADE_PUSH_TOKEN` under **Settings → Secrets and variables →
 Actions**. GitHub requires the Workflows permission when a release changes
-upstream workflow files. The token is used only to push the review branch.
+upstream workflow files. The token pushes the review branches and publishes
+the approved `main` update and its tags.
 Under **Settings → Actions → General**, allow GitHub Actions to create pull
 requests so the built-in token can open the draft. Update the repository
 secret when the token expires.
