@@ -37,6 +37,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
 const perfModulePath = fs.existsSync(path.join(__dirname, 'app-server-proxy-perf.js'))
   ? path.join(__dirname, 'app-server-proxy-perf.js')
   : path.join(__dirname, '../pi/app-server-proxy-perf.js');
@@ -520,6 +521,7 @@ const server = net.createServer((socket) => {
   activeSocketAuthenticated = false;
   let isAuthenticated = false;
   let authBuffer = Buffer.alloc(0);
+  const frameDecoder = new StringDecoder('utf8');
   let frameLineBuffer = '';
   let lastAuthMaterialLength = null;
   const threadPerf = createThreadProxyPerfTracker();
@@ -548,11 +550,12 @@ const server = net.createServer((socket) => {
   const handleSocketData = (chunk) => {
     if (!isAuthenticated) {
       authBuffer = Buffer.concat([authBuffer, chunk]);
-      if (authBuffer.length > maxHandshakeBytes) {
+      const newlineIndex = authBuffer.indexOf(0x0a);
+      const handshakeBytes = newlineIndex < 0 ? authBuffer.length : newlineIndex + 1;
+      if (handshakeBytes > maxHandshakeBytes) {
         socket.destroy(new Error('Authentication handshake exceeds maximum size.'));
         return;
       }
-      const newlineIndex = authBuffer.indexOf(0x0a);
       if (newlineIndex < 0) {
         return;
       }
@@ -595,18 +598,10 @@ const server = net.createServer((socket) => {
         logAppSurfaceMessageLength('runtime-proxy.gateway-tcp.open', 0);
       }
       clearTimeout(authTimeout);
-      const remaining = authBuffer.subarray(newlineIndex + 1);
+      chunk = authBuffer.subarray(newlineIndex + 1);
       authBuffer = Buffer.alloc(0);
-      if (remaining.length > 0) {
-        console.log(`TEMP: proxy forwarding buffered post-auth bytes=${remaining.length}`);
-        const writeOk = appServer.stdin.write(remaining);
-        if (!writeOk) {
-          socket.pause();
-        }
-      }
-      return;
     }
-    frameLineBuffer += chunk.toString('utf8');
+    frameLineBuffer += frameDecoder.write(chunk);
     const lines = frameLineBuffer.split('\n');
     frameLineBuffer = lines.pop() ?? '';
     for (const rawLine of lines) {
@@ -621,7 +616,8 @@ const server = net.createServer((socket) => {
         if (cliAuthBroker.handleGatewayFrame(frame)) {
           continue;
         }
-        const encodedLine = `${JSON.stringify(frame)}\n`;
+        // Forward the original frame so int64 IDs and numeric values stay exact.
+        const encodedLine = `${rawLine}\n`;
         const requestParsedAtNs = process.hrtime.bigint();
         if (frame.method === 'turn/start') {
           const prompt = Array.isArray(frame.params?.input)
@@ -702,13 +698,6 @@ const server = net.createServer((socket) => {
     socket.off('error', teardown);
     threadPerf.abandonPending('client_disconnected');
     if (!socket.destroyed) {
-      if (frameLineBuffer.length > 0) {
-        const writeOk = appServer.stdin.write(frameLineBuffer);
-        if (!writeOk) {
-          socket.pause();
-        }
-        frameLineBuffer = '';
-      }
       socket.end();
     }
     activeSocket = null;
