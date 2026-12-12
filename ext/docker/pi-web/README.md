@@ -140,7 +140,7 @@ then verifies the same contract in the completed Pi Web image. Useful overrides:
 ```shell
 CODEX_BASE_IMAGE_TAG=my-codex-docker-image
 BUILD_BASE_IMAGE=auto
-CODEX_RELEASE_TAG=rust-v0.175.0
+CODEX_RELEASE_TAG=rust-v0.177.3
 ```
 
 ## Compose Full Stack
