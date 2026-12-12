@@ -7,7 +7,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY sdk/typescript/package.json ./sdk/typescript/package.json
 RUN corepack enable && \
   pnpm --filter @openai/codex-sdk install --frozen-lockfile --prod=false --ignore-scripts
-COPY sdk/typescript/tsconfig.json sdk/typescript/tsup.config.ts ./sdk/typescript/
+COPY sdk/typescript/tsconfig.json sdk/typescript/tsdown.config.ts ./sdk/typescript/
 COPY sdk/typescript/src ./sdk/typescript/src
 RUN pnpm --filter @openai/codex-sdk run build && \
   test -s sdk/typescript/dist/index.js && \
