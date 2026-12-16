@@ -22,6 +22,11 @@ The image built from `ext/docker/pi` includes:
 - **codex-sdk-proxy** - a Node-based TCP bridge that uses the Codex TypeScript
   SDK, which shells out to the CLI, to run turns and stream JSONL events back to
   a single TCP client.
+- **Browser fonts** - Noto Color Emoji for status lights, Noto Core and CJK
+  for multilingual text, Inter and Lato for interfaces, Fira Code for code,
+  plus DejaVu and Liberation. The camera and web images inherit these fonts.
+  The base image checks glyph coverage and local Playwright image smoke tests
+  verify that Chromium paints the Connected indicator in green.
 - **ffmpeg** - general-purpose media inspection, transcoding, and streaming
   tooling, including RTP workflows that do not need camera hardware.
 - **PulseAudio runtime audio capture helpers** - a per-container null sink for
