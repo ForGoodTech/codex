@@ -22,6 +22,7 @@ CODEX_RUNTIME_IMAGE_CONTRACT_SOURCES=(
   "$CODEX_RUNTIME_IMAGE_CONTRACT_REPO_ROOT/ext/docker/pi/browser-audio-setup.sh"
   "$CODEX_RUNTIME_IMAGE_CONTRACT_REPO_ROOT/ext/docker/pi/browser-audio-rtp-stream.sh"
   "$CODEX_RUNTIME_IMAGE_CONTRACT_REPO_ROOT/ext/docker/pi/sdk-proxy.js"
+  "$CODEX_RUNTIME_IMAGE_CONTRACT_REPO_ROOT/ext/docker/pi/check-browser-fonts.js"
 )
 
 CODEX_RUNTIME_IMAGE_CONTRACT_PATHS=(
@@ -34,6 +35,7 @@ CODEX_RUNTIME_IMAGE_CONTRACT_PATHS=(
   /home/node/browser-audio-setup.sh
   /home/node/browser-audio-rtp-stream.sh
   /home/node/sdk-proxy.js
+  /home/node/check-browser-fonts.js
 )
 
 function codex_runtime_image_has_current_contract() {
