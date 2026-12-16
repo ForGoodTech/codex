@@ -427,7 +427,11 @@ if (!playwright.chromium) {
     launchOptions.executablePath = executablePath;
   }
   const browser = await playwright.chromium.launch(launchOptions);
-  await browser.close();
+  try {
+    await require("/home/node/check-browser-fonts.js")(browser);
+  } finally {
+    await browser.close();
+  }
   console.log("Playwright Chromium launch smoke test passed");
 })().catch((error) => {
   console.error("Playwright Chromium launch smoke test failed:", error);
