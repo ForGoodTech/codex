@@ -49,7 +49,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates \
   curl \
   dbus-x11 \
+  fontconfig \
+  fonts-dejavu-core \
+  fonts-firacode \
+  fonts-inter \
+  fonts-lato \
   fonts-liberation \
+  fonts-noto-cjk \
+  fonts-noto-color-emoji \
+  fonts-noto-core \
   chromium \
   dnsutils \
   ffmpeg \
@@ -100,6 +108,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Ensure default node user has access to /usr/local/share
 RUN mkdir -p /usr/local/share/npm-global && \
   chown -R node:node /usr/local/share
+
+# Check coverage in release builds as well as local Playwright smoke tests.
+RUN set -eu; \
+    for codepoint in 1f7e2 1f534 0628 0915 4e2d 3042 ac00 2211 2713; do \
+      test -n "$(fc-list ":charset=$codepoint" family)" || { echo "Missing glyph U+$codepoint" >&2; exit 1; }; \
+    done
 
 ARG USERNAME=node
 
@@ -189,6 +203,7 @@ RUN set -eux; \
     printf '%s\n' "${selected_browser_source}" > /home/node/.codex/playwright-browser-source
 
 # Make the TCP proxy available inside the image and accessible from the default home directory.
+COPY --chown=node:node ext/docker/pi/check-browser-fonts.js /home/node/check-browser-fonts.js
 COPY --chown=node:node ext/docker/pi/app-server-proxy.js /home/node/app-server-proxy.js
 COPY --chown=node:node ext/docker/pi/app-server-proxy-perf.js /home/node/app-server-proxy-perf.js
 COPY --chown=node:node ext/docker/pi/cli-auth-broker.js /home/node/cli-auth-broker.js
