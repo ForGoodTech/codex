@@ -917,8 +917,8 @@ function doctor() {
   done
   require_command php-fpm-webdev
 
-  php -m | rg -qi '^pdo_mysql$' || fail "PHP pdo_mysql extension is not enabled"
-  php -m | rg -qi '^mysqli$' || fail "PHP mysqli extension is not enabled"
+  php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);' || fail "PHP pdo_mysql extension is not enabled"
+  php -r 'exit(extension_loaded("mysqli") ? 0 : 1);' || fail "PHP mysqli extension is not enabled"
 
   if [[ "$check_config" -eq 1 ]]; then
     require_config
